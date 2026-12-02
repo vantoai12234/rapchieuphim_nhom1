@@ -10,6 +10,10 @@ import {
   countAdmins,
   countBookingsByUser,
   deleteUserById,
+  validateFullName,
+  validatePhoneNumber,
+  parseAndValidateDateOfBirth,
+  UserValidationError,
   User,
 } from "../models/user.model.js";
 import { authenticateToken, requireAdmin } from "./auth.js";
@@ -47,6 +51,50 @@ userRouter.get("/", authenticateToken, requireAdmin, async (_req, res) => {
   }
 });
 
+// [GET] /api/users/profile/:id - Lấy thông tin tài khoản mới nhất (kèm số vé đã xem & điểm tích lũy từ MySQL)
+userRouter.get("/profile/:id", async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: "ID tài khoản không hợp lệ!",
+      });
+    }
+
+    const user = await findUserById(id);
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: "Không tìm thấy thông tin tài khoản!",
+      });
+    }
+
+    return res.json({
+      success: true,
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        phone: user.phone || "",
+        date_of_birth: user.date_of_birth || null,
+        role: user.role || "customer",
+        status: user.status || "active",
+        points: Number(user.points ?? 0),
+        tickets_watched: Number(user.tickets_watched ?? 0),
+        last_login: user.last_login || null,
+        created_at: user.created_at,
+      },
+    });
+  } catch (error) {
+    console.error("Lỗi lấy thông tin hồ sơ:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Lỗi máy chủ khi tải thông tin cá nhân!",
+    });
+  }
+});
+
 // [PUT] /api/users/profile - Cập nhật thông tin cá nhân (Họ tên, SĐT, Email, Ngày sinh) vào MySQL
 userRouter.put("/profile", async (req, res) => {
   try {
@@ -56,6 +104,42 @@ userRouter.put("/profile", async (req, res) => {
       return res.status(400).json({
         success: false,
         message: "Thiếu thông tin người dùng bắt buộc (userId, name, email)!",
+      });
+    }
+
+    // Kiểm tra định dạng Họ và tên (chỉ chứa chữ cái và khoảng trắng)
+    const nameError = validateFullName(name);
+    if (nameError) {
+      return res.status(400).json({
+        success: false,
+        message: nameError,
+      });
+    }
+
+    // Kiểm tra định dạng Email
+    if (!/^\S+@\S+\.\S+$/.test(String(email).trim())) {
+      return res.status(400).json({
+        success: false,
+        message: "Email không đúng định dạng!",
+      });
+    }
+
+    // Kiểm tra Số điện thoại: 10 chữ số (0-9), bắt đầu từ số 0
+    const phoneError = validatePhoneNumber(phone, true);
+    if (phoneError) {
+      return res.status(400).json({
+        success: false,
+        message: phoneError,
+      });
+    }
+
+    // Kiểm tra Ngày sinh: hợp lệ và không vượt quá ngày giờ hiện tại
+    const { normalized: normalizedDob, error: dobError } =
+      parseAndValidateDateOfBirth(date_of_birth);
+    if (dobError) {
+      return res.status(400).json({
+        success: false,
+        message: dobError,
       });
     }
 
@@ -99,7 +183,7 @@ userRouter.put("/profile", async (req, res) => {
       name: name.trim(),
       email: email.trim().toLowerCase(),
       phone: phone ? phone.trim() : undefined,
-      date_of_birth: date_of_birth || undefined,
+      date_of_birth: normalizedDob || undefined,
     });
 
     const updatedUser = await findUserById(Number(userId));
@@ -110,6 +194,12 @@ userRouter.put("/profile", async (req, res) => {
       user: updatedUser,
     });
   } catch (error) {
+    if (error instanceof UserValidationError) {
+      return res.status(400).json({
+        success: false,
+        message: error.message,
+      });
+    }
     console.error("Lỗi cập nhật hồ sơ:", error);
     return res.status(500).json({
       success: false,
@@ -188,10 +278,11 @@ userRouter.put("/:id", authenticateToken, requireAdmin, async (req, res) => {
       return res.status(400).json({ success: false, message: "ID tài khoản không hợp lệ!" });
     }
 
-    const { name, email, phone, role, status } = req.body as {
+    const { name, email, phone, date_of_birth, role, status } = req.body as {
       name?: string;
       email?: string;
       phone?: string;
+      date_of_birth?: string;
       role?: string;
       status?: string;
     };
@@ -208,8 +299,25 @@ userRouter.put("/:id", authenticateToken, requireAdmin, async (req, res) => {
     if (email !== undefined && !/^\S+@\S+\.\S+$/.test(String(email).trim())) {
       return res.status(400).json({ success: false, message: "Email không hợp lệ!" });
     }
-    if (name !== undefined && !String(name).trim()) {
-      return res.status(400).json({ success: false, message: "Họ tên không được để trống!" });
+    if (name !== undefined) {
+      const nameError = validateFullName(name);
+      if (nameError) {
+        return res.status(400).json({ success: false, message: nameError });
+      }
+    }
+    if (phone !== undefined) {
+      const phoneError = validatePhoneNumber(phone, false);
+      if (phoneError) {
+        return res.status(400).json({ success: false, message: phoneError });
+      }
+    }
+    let normalizedDob: string | undefined;
+    if (date_of_birth !== undefined) {
+      const { normalized, error: dobError } = parseAndValidateDateOfBirth(date_of_birth);
+      if (dobError) {
+        return res.status(400).json({ success: false, message: dobError });
+      }
+      normalizedDob = normalized || "";
     }
 
     const existing = await findUserById(id);
@@ -221,6 +329,7 @@ userRouter.put("/:id", authenticateToken, requireAdmin, async (req, res) => {
       name: name !== undefined ? String(name).trim() : undefined,
       email: email !== undefined ? String(email).trim().toLowerCase() : undefined,
       phone: phone !== undefined ? String(phone).trim() : undefined,
+      date_of_birth: normalizedDob,
       role: role as "customer" | "manager" | "admin" | undefined,
       status: status as "active" | "locked" | "unverified" | undefined,
     });
@@ -244,6 +353,12 @@ userRouter.put("/:id", authenticateToken, requireAdmin, async (req, res) => {
       },
     });
   } catch (error: any) {
+    if (error instanceof UserValidationError) {
+      return res.status(400).json({
+        success: false,
+        message: error.message,
+      });
+    }
     console.error("Lỗi admin cập nhật người dùng:", error);
     if (error?.code === "ER_DUP_ENTRY") {
       return res.status(409).json({
